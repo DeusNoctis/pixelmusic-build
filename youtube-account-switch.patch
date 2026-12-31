@@ -1,0 +1,964 @@
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/data/feed/FeedInnerTubeApi.kt b/app/src/main/java/com/unshoo/pixelmusic/data/feed/FeedInnerTubeApi.kt
+index ecbe0ec..5bd1d37 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/data/feed/FeedInnerTubeApi.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/data/feed/FeedInnerTubeApi.kt
+@@ -25,6 +25,7 @@ import okhttp3.MediaType.Companion.toMediaType
+ import okhttp3.OkHttpClient
+ import okhttp3.Request
+ import okhttp3.RequestBody.Companion.toRequestBody
++import unshoo.ianshulyadav.pixelmusic.innertube.accountHeaders
+ import java.io.IOException
+ import java.util.concurrent.TimeUnit
+ import javax.inject.Inject
+@@ -129,7 +130,11 @@ class FeedInnerTubeApi @Inject constructor(
+         if (authenticated) {
+             val account = ytAuth.connection.value
+             ytAuth.cookieHeaderValue(account)?.let { builder.header("Cookie", it) }
+-            ytAuth.authorizationHeaderValue(account = account)?.let { builder.header("Authorization", it) }
++            ytAuth.authorizationHeaderValue(account = account)?.let {
++                builder.header("Authorization", it)
++                accountHeaders(account.session.pageId, account.session.authUser)
++                    .forEach { (name, value) -> builder.header(name, value) }
++            }
+         }
+ 
+         val request = builder
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/data/feed/FeedYtAuthBridge.kt b/app/src/main/java/com/unshoo/pixelmusic/data/feed/FeedYtAuthBridge.kt
+index 16546cf..474db5c 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/data/feed/FeedYtAuthBridge.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/data/feed/FeedYtAuthBridge.kt
+@@ -1,5 +1,6 @@
+ package com.unshoo.pixelmusic.data.feed
+ 
++import com.unshoo.pixelmusic.data.model.youtube.YoutubeSession
+ import com.unshoo.pixelmusic.data.remote.youtube.DatastoreRepository
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+@@ -20,6 +21,7 @@ data class YtConnection(
+     val cookies: Map<String, String> = emptyMap(),
+     val channelHandle: String? = null,
+     val photoUrl: String? = null,
++    val session: YoutubeSession = YoutubeSession(),
+ ) {
+     companion object {
+         val DISCONNECTED = YtConnection()
+@@ -37,11 +39,11 @@ class FeedYtAuthBridge @Inject constructor(
+     init {
+         scope.launch {
+             combine(
+-                datastoreRepository.cookies,
++                datastoreRepository.auth,
+                 datastoreRepository.ytUsername,
+                 datastoreRepository.ytHandle,
+                 datastoreRepository.ytAvatarUrl
+-            ) { cookiesObj, name, handle, avatarUrl ->
++            ) { (cookiesObj, session), name, handle, avatarUrl ->
+                 val rawCookie = cookiesObj.toRawCookie()
+                 val parsed = parseCookieHeader(rawCookie)
+                 val isConnected = parsed.isNotEmpty() && ("SAPISID" in parsed || "__Secure-3PAPISID" in parsed)
+@@ -51,7 +53,8 @@ class FeedYtAuthBridge @Inject constructor(
+                         accountName = name.ifBlank { "YouTube Account" },
+                         cookies = parsed,
+                         channelHandle = handle.takeIf { it.isNotBlank() },
+-                        photoUrl = avatarUrl.takeIf { it.isNotBlank() }
++                        photoUrl = avatarUrl.takeIf { it.isNotBlank() },
++                        session = session
+                     )
+                 } else {
+                     YtConnection.DISCONNECTED
+@@ -74,7 +77,8 @@ class FeedYtAuthBridge @Inject constructor(
+     }
+ 
+     suspend fun awaitLoadedConnection(): YtConnection {
+-        val raw = datastoreRepository.cookies.first().toRawCookie()
++        val (cookiesObj, session) = datastoreRepository.auth.first()
++        val raw = cookiesObj.toRawCookie()
+         val parsed = parseCookieHeader(raw)
+         val isConnected = parsed.isNotEmpty() && ("SAPISID" in parsed || "__Secure-3PAPISID" in parsed)
+         val name = datastoreRepository.ytUsername.first()
+@@ -86,7 +90,8 @@ class FeedYtAuthBridge @Inject constructor(
+                 accountName = name.ifBlank { "YouTube Account" },
+                 cookies = parsed,
+                 channelHandle = handle.takeIf { it.isNotBlank() },
+-                photoUrl = avatarUrl.takeIf { it.isNotBlank() }
++                photoUrl = avatarUrl.takeIf { it.isNotBlank() },
++                session = session
+             )
+         } else {
+             YtConnection.DISCONNECTED
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/data/model/youtube/PixelMusicSettings.kt b/app/src/main/java/com/unshoo/pixelmusic/data/model/youtube/PixelMusicSettings.kt
+index e8a2b69..f5f7ede 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/data/model/youtube/PixelMusicSettings.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/data/model/youtube/PixelMusicSettings.kt
+@@ -3,7 +3,7 @@ package com.unshoo.pixelmusic.data.model.youtube
+ data class PixelMusicSettings(
+     val updateChannel: UpdateChannel = UpdateChannel.Stable,
+     val cookies: Cookies = Cookies(),
+-    val dataSyncId: String = "",
++    val session: YoutubeSession = YoutubeSession(),
+     val showPodcastPlaylist: Boolean = true,
+     val useSpecialLanguage: Boolean = false,
+     val useAudioOffload: Boolean = false,
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/data/model/youtube/YoutubeSession.kt b/app/src/main/java/com/unshoo/pixelmusic/data/model/youtube/YoutubeSession.kt
+new file mode 100644
+index 0000000..5d45c0e
+--- /dev/null
++++ b/app/src/main/java/com/unshoo/pixelmusic/data/model/youtube/YoutubeSession.kt
+@@ -0,0 +1,46 @@
++package com.unshoo.pixelmusic.data.model.youtube
++
++/**
++ * Identifies which channel of the signed-in Google login the app acts as.
++ *
++ * Cookies alone only identify the Google login. A login can own several channels (brand accounts),
++ * and a cookie jar can hold several Google logins, so both have to be stated on every request.
++ *
++ * @property dataSyncId sent as `context.user.onBehalfOfUser`
++ * @property pageId sent as `X-Goog-PageId`; blank for the login's primary channel
++ * @property authUser sent as `X-Goog-AuthUser`; index of the Google login inside the cookie jar
++ */
++data class YoutubeSession(
++    val dataSyncId: String = "",
++    val pageId: String = "",
++    val authUser: String = "",
++) {
++    companion object {
++        /**
++         * Builds a session from the values YouTube Music exposes in `ytcfg`.
++         *
++         * `DATASYNC_ID` is `"<channel>||<user>"` for a secondary channel and `"<user>||"` for the
++         * primary one. Returns null when the page has no signed-in account.
++         */
++        fun fromPageConfig(
++            dataSyncId: String?,
++            delegatedSessionId: String?,
++            sessionIndex: String?,
++        ): YoutubeSession? {
++            val raw = dataSyncId.clean()
++            val first = raw.substringBefore("||").trim()
++            if (first.isEmpty()) return null
++
++            val isSecondaryChannel = raw.substringAfter("||", "").isNotBlank()
++            val pageId = if (isSecondaryChannel) first else delegatedSessionId.clean()
++            return YoutubeSession(
++                dataSyncId = pageId.ifEmpty { first },
++                pageId = pageId,
++                authUser = sessionIndex.clean().filter(Char::isDigit),
++            )
++        }
++
++        private fun String?.clean(): String =
++            this?.trim()?.takeUnless { it == "null" || it == "undefined" }.orEmpty()
++    }
++}
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/Constants.kt b/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/Constants.kt
+index f4a3487..3810967 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/Constants.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/Constants.kt
+@@ -59,6 +59,8 @@ object Constants {
+         const val COOKIES_KEY = "cookies"
+         const val UPDATE_CHANNEL_KEY = "update-channel"
+         const val DATA_SYNC_ID = "data-sync-id"
++        const val PAGE_ID = "page-id"
++        const val AUTH_USER = "auth-user"
+         const val SHOW_PODCAST_PLAYLIST = "show-podcast-playlist"
+         const val USE_SPECIAL_LANGUAGE = "use-special-language"
+         const val USE_AUDIO_OFFLOAD = "use-audio-offload"
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/DatastoreRepository.kt b/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/DatastoreRepository.kt
+index a52533d..f5abaa8 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/DatastoreRepository.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/DatastoreRepository.kt
+@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
+ import androidx.datastore.preferences.preferencesDataStore
+ import com.unshoo.pixelmusic.data.model.youtube.Cookies
+ import com.unshoo.pixelmusic.data.model.youtube.PixelMusicSettings
++import com.unshoo.pixelmusic.data.model.youtube.YoutubeSession
+ import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.flow.map
+ 
+@@ -19,6 +20,8 @@ open class DatastoreRepository(private val context: Context) {
+     object PreferenceKeys {
+         val COOKIES = stringPreferencesKey(Constants.Datastore.COOKIES_KEY)
+         val DATA_SYNC_ID = stringPreferencesKey(Constants.Datastore.DATA_SYNC_ID)
++        val PAGE_ID = stringPreferencesKey(Constants.Datastore.PAGE_ID)
++        val AUTH_USER = stringPreferencesKey(Constants.Datastore.AUTH_USER)
+         val UPDATE_CHANNEL = stringPreferencesKey(Constants.Datastore.UPDATE_CHANNEL_KEY)
+         val SHOW_PODCAST_PLAYLIST = booleanPreferencesKey(Constants.Datastore.SHOW_PODCAST_PLAYLIST)
+         val USE_SPECIAL_LANGUAGE = booleanPreferencesKey(Constants.Datastore.USE_SPECIAL_LANGUAGE)
+@@ -73,14 +76,13 @@ open class DatastoreRepository(private val context: Context) {
+         val avoidRepetitiveSongs = it[PreferenceKeys.AVOID_REPETITIVE_SONGS] ?: false
+         val preloadQueueEnabled = it[PreferenceKeys.PRELOAD_QUEUE_ENABLED] ?: true
+         val preloadQueueSize = it[PreferenceKeys.PRELOAD_QUEUE_SIZE] ?: 5
+-        val cookies = cookies.first()
+-        val dataSyncId = dataSyncId.first()
++        val (cookies, session) = it.readAuth()
+ 
+         PixelMusicSettings(
+             updateChannel = updateChannel,
+             showPodcastPlaylist = showPodcastPlaylist,
+             cookies = cookies,
+-            dataSyncId = dataSyncId,
++            session = session,
+             useSpecialLanguage = useSpecialLanguage,
+             useAudioOffload = useAudioOffload,
+             keepScreenOn = keepScreenOn,
+@@ -105,9 +107,15 @@ open class DatastoreRepository(private val context: Context) {
+         Cookies(it[PreferenceKeys.COOKIES] ?: "")
+     }
+ 
+-    val dataSyncId = context.youtubeDataStore.data.map {
+-        it[PreferenceKeys.DATA_SYNC_ID] ?: ""
+-    }
++    /** Cookies and the selected channel, always read from the same snapshot. */
++    val auth = context.youtubeDataStore.data.map { it.readAuth() }
++
++    private fun Preferences.readAuth(): Pair<Cookies, YoutubeSession> =
++        Cookies(this[PreferenceKeys.COOKIES] ?: "") to YoutubeSession(
++            dataSyncId = this[PreferenceKeys.DATA_SYNC_ID] ?: "",
++            pageId = this[PreferenceKeys.PAGE_ID] ?: "",
++            authUser = this[PreferenceKeys.AUTH_USER] ?: ""
++        )
+ 
+     val ytUsername = context.youtubeDataStore.data.map {
+         it[PreferenceKeys.YT_USERNAME] ?: ""
+@@ -137,17 +145,16 @@ open class DatastoreRepository(private val context: Context) {
+         }
+     }
+ 
+-    suspend fun saveCookies(cookies: Cookies) {
++    suspend fun saveSession(cookies: Cookies, session: YoutubeSession) {
+         context.youtubeDataStore.edit {
+             it[PreferenceKeys.COOKIES] = cookies.toRawCookie()
++            it[PreferenceKeys.DATA_SYNC_ID] = session.dataSyncId
++            it[PreferenceKeys.PAGE_ID] = session.pageId
++            it[PreferenceKeys.AUTH_USER] = session.authUser
+         }
+     }
+ 
+-    suspend fun saveDataSyncId(newId: String) {
+-        context.youtubeDataStore.edit {
+-            it[PreferenceKeys.DATA_SYNC_ID] = newId
+-        }
+-    }
++    suspend fun clearSession() = saveSession(Cookies(""), YoutubeSession())
+ 
+     suspend fun saveSyncEnabled(enabled: Boolean) {
+         context.youtubeDataStore.edit {
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/YoutubeAuthHelper.kt b/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/YoutubeAuthHelper.kt
+index 07effdc..a8e6b1b 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/YoutubeAuthHelper.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/YoutubeAuthHelper.kt
+@@ -1,6 +1,5 @@
+ package com.unshoo.pixelmusic.data.remote.youtube
+ 
+-import com.unshoo.pixelmusic.data.model.youtube.Cookies
+ import com.unshoo.pixelmusic.data.model.youtube.PixelMusicSettings
+ import kotlinx.serialization.json.JsonObject
+ import kotlinx.serialization.json.JsonPrimitive
+@@ -8,6 +7,7 @@ import kotlinx.serialization.json.buildJsonObject
+ import kotlinx.serialization.json.jsonObject
+ import kotlinx.serialization.json.jsonPrimitive
+ import kotlinx.serialization.json.put
++import unshoo.ianshulyadav.pixelmusic.innertube.accountHeaders
+ import java.security.MessageDigest
+ import kotlin.text.Charsets.UTF_8
+ 
+@@ -18,7 +18,7 @@ object YoutubeAuthHelper {
+             val user = buildJsonObject {
+                 put("lockedSafetyMode", JsonPrimitive(false))
+                 if (settings != null) {
+-                    put("onBehalfOfUser", settings.dataSyncId)
++                    put("onBehalfOfUser", settings.session.dataSyncId)
+                 }
+             }
+ 
+@@ -39,7 +39,8 @@ object YoutubeAuthHelper {
+         }
+     }
+ 
+-    fun getHeaders(cookies: Cookies): Map<String, Any> {
++    fun getHeaders(settings: PixelMusicSettings): Map<String, Any> {
++        val cookies = settings.cookies
+         val client = Constants.YoutubeApi.Browse.CLIENT["client"]?.jsonObject
+         val headers = mutableMapOf(
+             "Content-Type" to "application/json",
+@@ -57,6 +58,7 @@ object YoutubeAuthHelper {
+         val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"]
+         if (sapisidCookie != null) {
+             headers["Authorization"] = generateSapisidHash(sapisidCookie)
++            headers.putAll(accountHeaders(settings.session.pageId, settings.session.authUser))
+         }
+ 
+         return headers
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/YoutubeRequestHelper.kt b/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/YoutubeRequestHelper.kt
+index 23b6321..aaa3a3b 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/YoutubeRequestHelper.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/data/remote/youtube/YoutubeRequestHelper.kt
+@@ -84,7 +84,7 @@ object YoutubeRequestHelper {
+             })
+         }
+ 
+-        val headers = YoutubeAuthHelper.getHeaders(settings.cookies)
++        val headers = YoutubeAuthHelper.getHeaders(settings)
+ 
+         val (_, _, result) = url.httpPost().jsonBody(body.toString())
+             .header(headers)
+@@ -111,7 +111,7 @@ object YoutubeRequestHelper {
+             YoutubeAuthHelper.buildContextBody(idName, id, settings)
+ 
+         val headers = if (settings != null) {
+-            YoutubeAuthHelper.getHeaders(settings.cookies)
++            YoutubeAuthHelper.getHeaders(settings)
+         } else {
+             mapOf()
+         }
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/AccountsScreen.kt b/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/AccountsScreen.kt
+index 8364b0b..9bf0aa2 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/AccountsScreen.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/AccountsScreen.kt
+@@ -945,6 +945,24 @@ private fun YouTubeAccountCard(
+                     }
+                 }
+ 
++                OutlinedButton(
++                    onClick = onSignIn,
++                    enabled = !account.isLoggingOut,
++                    shape = AbsoluteSmoothCornerShape(18.dp, 60),
++                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
++                    colors = ButtonDefaults.outlinedButtonColors(
++                        contentColor = Color.White
++                    ),
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .height(48.dp)
++                ) {
++                    Text(
++                        text = stringResource(R.string.youtube_auth_switch_account),
++                        fontWeight = FontWeight.SemiBold
++                    )
++                }
++
+                 OutlinedButton(
+                     onClick = onLogout,
+                     enabled = !account.isLoggingOut,
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthScreen.kt b/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthScreen.kt
+index fdc9d1c..2f45980 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthScreen.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthScreen.kt
+@@ -2,21 +2,64 @@ package com.unshoo.pixelmusic.presentation.screens.youtube
+ 
+ import android.annotation.SuppressLint
+ import android.view.ViewGroup
+-import android.webkit.JavascriptInterface
+ import android.webkit.WebView
+ import android.webkit.WebViewClient
+ import android.widget.Toast
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.statusBarsPadding
++import androidx.compose.material3.Button
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.viewinterop.AndroidView
+ import androidx.hilt.navigation.compose.hiltViewModel
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import androidx.webkit.WebSettingsCompat
+ import androidx.webkit.WebViewFeature
++import com.unshoo.pixelmusic.R
++import com.unshoo.pixelmusic.data.model.youtube.YoutubeSession
+ import com.unshoo.pixelmusic.data.remote.youtube.Constants
+ import kotlinx.coroutines.flow.collectLatest
++import org.json.JSONObject
++
++/** Reads the channel that is active on the page right now, i.e. after any "Switch account". */
++private const val READ_SESSION_JS = """
++(function () {
++  try {
++    if (location.hostname !== 'music.youtube.com') return null;
++    var c = (window.yt && window.yt.config_) || (window.ytcfg && window.ytcfg.data_);
++    if (!c || !c.DATASYNC_ID) return null;
++    return {
++      dataSyncId: String(c.DATASYNC_ID),
++      delegatedSessionId: c.DELEGATED_SESSION_ID ? String(c.DELEGATED_SESSION_ID) : '',
++      sessionIndex: c.SESSION_INDEX == null ? '' : String(c.SESSION_INDEX)
++    };
++  } catch (e) { return null; }
++})()
++"""
++
++private fun parseSession(json: String?): YoutubeSession? = runCatching {
++    val config = JSONObject(json.orEmpty())
++    YoutubeSession.fromPageConfig(
++        dataSyncId = config.optString("dataSyncId"),
++        delegatedSessionId = config.optString("delegatedSessionId"),
++        sessionIndex = config.optString("sessionIndex"),
++    )
++}.getOrNull()
+ 
+ @SuppressLint("SetJavaScriptEnabled")
+ @Composable
+@@ -25,6 +68,8 @@ fun AuthScreen(
+     authViewModel: AuthViewModel = hiltViewModel()
+ ) {
+     val context = LocalContext.current
++    val uiState by authViewModel.uiState.collectAsStateWithLifecycle()
++    var webView by remember { mutableStateOf<WebView?>(null) }
+ 
+     LaunchedEffect(Unit) {
+         authViewModel.eventFlow.collectLatest { event ->
+@@ -33,48 +78,80 @@ fun AuthScreen(
+                     Toast.makeText(context, "Successfully logged in!", Toast.LENGTH_SHORT).show()
+                     onBack()
+                 }
++                AuthViewModel.ScreenEvent.Out.AccountNotReady -> {
++                    Toast.makeText(
++                        context,
++                        context.getString(R.string.youtube_auth_not_ready),
++                        Toast.LENGTH_SHORT
++                    ).show()
++                }
+             }
+         }
+     }
+ 
+-    AndroidView(
+-        modifier = Modifier.fillMaxSize(),
+-        factory = { ctx ->
+-            WebView(ctx).apply {
+-                layoutParams = ViewGroup.LayoutParams(
+-                    ViewGroup.LayoutParams.MATCH_PARENT,
+-                    ViewGroup.LayoutParams.MATCH_PARENT
+-                )
++    Column(modifier = Modifier.fillMaxSize()) {
++        // Kept at the top: the mini player overlays the bottom of every screen.
++        if (uiState.isLoggedIn) {
++            Surface(tonalElevation = 3.dp) {
++                Column(
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .statusBarsPadding()
++                        .padding(16.dp),
++                    verticalArrangement = Arrangement.spacedBy(12.dp)
++                ) {
++                    Text(
++                        text = stringResource(R.string.youtube_auth_switch_hint),
++                        style = MaterialTheme.typography.bodyMedium
++                    )
++                    Button(
++                        onClick = {
++                            webView?.evaluateJavascript(READ_SESSION_JS) { json ->
++                                authViewModel.confirmAccount(parseSession(json))
++                            }
++                        },
++                        enabled = !uiState.isSaving,
++                        modifier = Modifier.fillMaxWidth()
++                    ) {
++                        Text(text = stringResource(R.string.youtube_auth_use_account))
++                    }
++                }
++            }
++        }
+ 
+-                settings.javaScriptEnabled = true
+-                settings.domStorageEnabled = true
++        AndroidView(
++            modifier = Modifier
++                .fillMaxWidth()
++                .weight(1f),
++            factory = { ctx ->
++                WebView(ctx).apply {
++                    layoutParams = ViewGroup.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT,
++                        ViewGroup.LayoutParams.MATCH_PARENT
++                    )
+ 
+-                if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+-                    WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true)
+-                }
++                    settings.javaScriptEnabled = true
++                    settings.domStorageEnabled = true
+ 
+-                webViewClient = object : WebViewClient() {
+-                    override fun onPageFinished(view: WebView?, url: String?) {
+-                        super.onPageFinished(view, url)
+-                        loadUrl("javascript:Android.onRetrieveDataSyncId(window.yt.config_.DATASYNC_ID)")
+-                        authViewModel.onPageFinished(url)
++                    if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
++                        WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true)
+                     }
+-                }
+-                addJavascriptInterface(object {
+-                    @JavascriptInterface
+-                    fun onRetrieveDataSyncId(newDataSyncId: String?) {
+-                        if (newDataSyncId != null) {
+-                            val dataSyncId = newDataSyncId.substringBefore("||")
+-                            authViewModel.onDataSyncIdFound(dataSyncId)
++
++                    webViewClient = object : WebViewClient() {
++                        override fun onPageFinished(view: WebView?, url: String?) {
++                            super.onPageFinished(view, url)
++                            authViewModel.onPageFinished(url)
+                         }
+                     }
+-                }, "Android")
+-                loadUrl(Constants.Auth.START_URL)
++                    loadUrl(Constants.Auth.START_URL)
++                    webView = this
++                }
++            },
++            onRelease = { view ->
++                webView = null
++                view.stopLoading()
++                view.destroy()
+             }
+-        },
+-        onRelease = { view ->
+-            view.stopLoading()
+-            view.destroy()
+-        }
+-    )
++        )
++    }
+ }
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthState.kt b/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthState.kt
+index fad5a01..1ea86a9 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthState.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthState.kt
+@@ -1,5 +1,6 @@
+ package com.unshoo.pixelmusic.presentation.screens.youtube
+ 
+ data class SettingsState(
+-    val isLoggedIn: Boolean = false
++    val isLoggedIn: Boolean = false,
++    val isSaving: Boolean = false,
+ )
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthViewModel.kt b/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthViewModel.kt
+index 97f0143..2d08c56 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthViewModel.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/presentation/screens/youtube/AuthViewModel.kt
+@@ -3,17 +3,23 @@ package com.unshoo.pixelmusic.presentation.screens.youtube
+ import android.webkit.CookieManager
+ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.viewModelScope
+-import com.unshoo.pixelmusic.data.remote.youtube.DatastoreRepository
+ import com.unshoo.pixelmusic.data.model.youtube.Cookies
++import com.unshoo.pixelmusic.data.model.youtube.YoutubeSession
++import com.unshoo.pixelmusic.data.remote.youtube.DatastoreRepository
+ import com.unshoo.pixelmusic.data.worker.SyncManager
+ import com.unshoo.pixelmusic.data.worker.YouTubeLibrarySyncManager
+-import unshoo.ianshulyadav.pixelmusic.innertube.YouTube
++import com.unshoo.pixelmusic.di.AppScope
++import com.unshoo.pixelmusic.presentation.viewmodel.ListeningStatsTracker
+ import dagger.hilt.android.lifecycle.HiltViewModel
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.flow.MutableSharedFlow
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.asSharedFlow
++import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.update
+ import kotlinx.coroutines.launch
++import unshoo.ianshulyadav.pixelmusic.innertube.YouTube
+ import javax.inject.Inject
+ 
+ @HiltViewModel
+@@ -21,49 +27,68 @@ class AuthViewModel @Inject constructor(
+     private val datastoreRepository: DatastoreRepository,
+     private val syncManager: SyncManager,
+     private val youTubeLibrarySyncManager: YouTubeLibrarySyncManager,
+-    private val listeningStatsTracker: com.unshoo.pixelmusic.presentation.viewmodel.ListeningStatsTracker
++    private val listeningStatsTracker: ListeningStatsTracker,
++    @AppScope private val appScope: CoroutineScope,
+ ) : ViewModel() {
+     private val _uiState = MutableStateFlow(SettingsState())
++    val uiState = _uiState.asStateFlow()
+ 
+     private val _eventsChannel = MutableSharedFlow<ScreenEvent.Out>()
+     val eventFlow = _eventsChannel.asSharedFlow()
+ 
++    /**
++     * Signing in no longer closes the screen: Google always lands on the default channel, so the
++     * user needs the chance to switch before confirming with [confirmAccount].
++     */
+     fun onPageFinished(url: String?) {
+-        viewModelScope.launch {
+-            val cookieManager = CookieManager.getInstance()
+-            val cookies = cookieManager.getCookie("https://music.youtube.com").orEmpty()
+-            if ((cookies.contains("SAPISID") || cookies.contains("__Secure-3PAPISID")) && !_uiState.value.isLoggedIn) {
+-                saveCookies(Cookies(cookies))
+-                _uiState.update { it.copy(isLoggedIn = true) }
+-                _eventsChannel.emit(ScreenEvent.Out.LoginCompleted)
+-                launch(kotlinx.coroutines.Dispatchers.IO) { youTubeLibrarySyncManager.syncNow(force = true) }
+-                // Immediately pull YT Music listening history so Recently Played shows
+-                // local songs + authenticated YT history after login.
+-                listeningStatsTracker.refreshMergedYoutubeHistory()
+-                syncManager.incrementalSync()
+-            }
+-        }
++        val onMusicPage = url?.startsWith("$MUSIC_ORIGIN/") == true
++        _uiState.update { it.copy(isLoggedIn = onMusicPage && hasLoginCookie(readCookies())) }
+     }
+ 
+-    fun onDataSyncIdFound(dataSyncId: String) {
+-        viewModelScope.launch {
+-            datastoreRepository.saveDataSyncId(dataSyncId)
+-            YouTube.dataSyncId = dataSyncId
++    fun confirmAccount(session: YoutubeSession?) {
++        if (_uiState.value.isSaving) return
++        val rawCookie = readCookies()
++        if (session == null || !hasLoginCookie(rawCookie)) {
++            viewModelScope.launch { _eventsChannel.emit(ScreenEvent.Out.AccountNotReady) }
++            return
+         }
+-    }
+ 
+-    private fun saveCookies(cookies: Cookies) {
++        _uiState.update { it.copy(isSaving = true) }
+         viewModelScope.launch {
+-            datastoreRepository.saveCookies(cookies)
+-            val raw = cookies.toRawCookie()
+-            YouTube.cookie = raw
+-            YouTube.useLoginForBrowse = raw.contains("SAPISID=") || raw.contains("__Secure-3PAPISID=")
++            datastoreRepository.saveSession(Cookies(rawCookie), session)
++            YouTube.applySession(
++                cookie = rawCookie,
++                dataSyncId = session.dataSyncId,
++                pageId = session.pageId,
++                authUser = session.authUser,
++            )
++            YouTube.useLoginForBrowse = true
++
++            // App-scoped: viewModelScope is cancelled as soon as this screen closes.
++            appScope.launch(Dispatchers.IO) { youTubeLibrarySyncManager.syncNow(force = true) }
++            // Immediately pull YT Music listening history so Recently Played shows
++            // local songs + authenticated YT history after login.
++            listeningStatsTracker.refreshMergedYoutubeHistory()
++            syncManager.incrementalSync()
++
++            _eventsChannel.emit(ScreenEvent.Out.LoginCompleted)
+         }
+     }
+ 
++    private fun readCookies(): String =
++        CookieManager.getInstance().getCookie(MUSIC_ORIGIN).orEmpty()
++
++    private fun hasLoginCookie(rawCookie: String): Boolean =
++        rawCookie.contains("SAPISID=") || rawCookie.contains("__Secure-3PAPISID=")
++
+     sealed interface ScreenEvent {
+         sealed class Out {
+             object LoginCompleted : Out()
++            object AccountNotReady : Out()
+         }
+     }
++
++    private companion object {
++        const val MUSIC_ORIGIN = "https://music.youtube.com"
++    }
+ }
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/AccountsViewModel.kt b/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/AccountsViewModel.kt
+index 7219a03..1a49272 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/AccountsViewModel.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/AccountsViewModel.kt
+@@ -274,8 +274,7 @@ class AccountsViewModel @Inject constructor(
+                         }
+                         ExternalServiceAccount.GOOGLE_DRIVE -> gDriveRepository.logout()
+                         ExternalServiceAccount.YOUTUBE -> {
+-                            datastoreRepository.saveCookies(com.unshoo.pixelmusic.data.model.youtube.Cookies(""))
+-                            datastoreRepository.saveDataSyncId("")
++                            datastoreRepository.clearSession()
+                             val cookieManager = android.webkit.CookieManager.getInstance()
+                             cookieManager.removeAllCookies(null)
+                             cookieManager.flush()
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/MainViewModel.kt b/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/MainViewModel.kt
+index 5314339..fe9632f 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/MainViewModel.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/MainViewModel.kt
+@@ -2,6 +2,8 @@ package com.unshoo.pixelmusic.presentation.viewmodel
+ 
+ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.viewModelScope
++import com.unshoo.pixelmusic.data.model.youtube.Cookies
++import com.unshoo.pixelmusic.data.model.youtube.YoutubeSession
+ import com.unshoo.pixelmusic.data.preferences.UserPreferencesRepository
+ import com.unshoo.pixelmusic.data.repository.MusicRepository
+ import com.unshoo.pixelmusic.data.worker.SyncManager
+@@ -28,7 +30,7 @@ class MainViewModel @Inject constructor(
+     userPreferencesRepository: UserPreferencesRepository
+ ) : ViewModel() {
+ 
+-    private var lastKnownCookie: String? = null
++    private var lastKnownAuth: Pair<Cookies, YoutubeSession>? = null
+     private var profileRefreshJob: Job? = null
+ 
+     init {
+@@ -36,17 +38,23 @@ class MainViewModel @Inject constructor(
+             playlistPreferencesRepository.pruneExpiredPlaylists()
+         }
+         viewModelScope.launch {
+-            datastoreRepository.cookies
+-                .map { it.toRawCookie() }
++            datastoreRepository.auth
+                 .distinctUntilChanged()
+-                .collect { rawCookie ->
+-                    val isInitialValue = lastKnownCookie == null
++                .collect { auth ->
++                    val (cookies, session) = auth
++                    val rawCookie = cookies.toRawCookie()
++                    val isInitialValue = lastKnownAuth == null
+                     val hasAuth = rawCookie.contains("SAPISID=") || rawCookie.contains("__Secure-3PAPISID=")
+-                    unshoo.ianshulyadav.pixelmusic.innertube.YouTube.cookie = rawCookie
++                    unshoo.ianshulyadav.pixelmusic.innertube.YouTube.applySession(
++                        cookie = rawCookie,
++                        dataSyncId = session.dataSyncId,
++                        pageId = session.pageId,
++                        authUser = session.authUser,
++                    )
+                     unshoo.ianshulyadav.pixelmusic.innertube.YouTube.useLoginForBrowse = hasAuth
+-                    lastKnownCookie = rawCookie
++                    lastKnownAuth = auth
+                     if (rawCookie.isNotEmpty()) {
+-                        refreshProfile(rawCookie, delayForColdStart = isInitialValue)
++                        refreshProfile(auth, delayForColdStart = isInitialValue)
+                     } else {
+                         unshoo.ianshulyadav.pixelmusic.innertube.YouTube.useLoginForBrowse = false
+                         profileRefreshJob?.cancel()
+@@ -55,20 +63,14 @@ class MainViewModel @Inject constructor(
+                     }
+                 }
+         }
+-        viewModelScope.launch {
+-            datastoreRepository.dataSyncId.collect { id ->
+-                unshoo.ianshulyadav.pixelmusic.innertube.YouTube.dataSyncId = id
+-                LogUtils.d(this@MainViewModel, "MainViewModel: Syncing dataSyncId to YouTube singleton.")
+-            }
+-        }
+     }
+ 
+-    private fun refreshProfile(cookie: String, delayForColdStart: Boolean) {
++    private fun refreshProfile(auth: Pair<Cookies, YoutubeSession>, delayForColdStart: Boolean) {
+         profileRefreshJob?.cancel()
+         profileRefreshJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+             com.unshoo.pixelmusic.utils.AppReadinessSignal.awaitReady()
+             if (delayForColdStart) delay(10_000L)
+-            if (lastKnownCookie != cookie) return@launch
++            if (lastKnownAuth != auth) return@launch
+             try {
+                 unshoo.ianshulyadav.pixelmusic.innertube.YouTube.accountInfo()
+                     .onSuccess { info ->
+diff --git a/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/SettingsViewModel.kt b/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/SettingsViewModel.kt
+index ed7d33a..12e1ecd 100644
+--- a/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/SettingsViewModel.kt
++++ b/app/src/main/java/com/unshoo/pixelmusic/presentation/viewmodel/SettingsViewModel.kt
+@@ -1098,8 +1098,7 @@ class SettingsViewModel @Inject constructor(
+ 
+     fun logoutYoutube() {
+         viewModelScope.launch {
+-            datastoreRepository.saveCookies(com.unshoo.pixelmusic.data.model.youtube.Cookies(""))
+-            datastoreRepository.saveDataSyncId("")
++            datastoreRepository.clearSession()
+             datastoreRepository.saveYtProfile("", "", "")
+             val cookieManager = android.webkit.CookieManager.getInstance()
+             cookieManager.removeAllCookies(null)
+diff --git a/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/InnerTube.kt b/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/InnerTube.kt
+index 4c481b2..617c324 100644
+--- a/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/InnerTube.kt
++++ b/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/InnerTube.kt
+@@ -243,6 +243,8 @@ class InnerTube {
+                     val currentTime = System.currentTimeMillis() / 1000
+                     val sapisidHash = sha1("$currentTime ${cookieMap["SAPISID"]} $requestOrigin")
+                     append("Authorization", "SAPISIDHASH ${currentTime}_${sapisidHash}")
++                    accountHeaders(authState.pageId, authState.authUser)
++                        .forEach { (name, value) -> append(name, value) }
+                 }
+             }
+         }
+@@ -366,7 +368,7 @@ class InnerTube {
+                 signatureTimestamp = signatureTimestamp,
+                 poToken = poToken,
+                 setLogin = setLogin,
+-                authState = authState,
++                authState = authState.copy(pageId = null),
+                 includeDataSyncId = false,
+             )
+         }
+diff --git a/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/PlaybackAuthState.kt b/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/PlaybackAuthState.kt
+index be162c4..e29ab5b 100644
+--- a/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/PlaybackAuthState.kt
++++ b/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/PlaybackAuthState.kt
+@@ -18,6 +18,8 @@ data class PlaybackAuthState(
+     val cookie: String? = null,
+     val visitorData: String? = null,
+     val dataSyncId: String? = null,
++    val pageId: String? = null,
++    val authUser: String? = null,
+     val poToken: String? = null,
+     val poTokenGvs: String? = null,
+     val poTokenPlayer: String? = null,
+@@ -41,6 +43,8 @@ data class PlaybackAuthState(
+                 cookie.orEmpty(),
+                 visitorData.orEmpty(),
+                 dataSyncId.orEmpty(),
++                pageId.orEmpty(),
++                authUser.orEmpty(),
+                 poToken.orEmpty(),
+                 poTokenGvs.orEmpty(),
+                 poTokenPlayer.orEmpty(),
+@@ -53,6 +57,8 @@ data class PlaybackAuthState(
+             cookie = cookie.normalizeAuthValue(),
+             visitorData = visitorData.normalizeAuthValue(),
+             dataSyncId = dataSyncId.normalizeDataSyncId(),
++            pageId = pageId.normalizeAuthValue(),
++            authUser = authUser.normalizeAuthValue(),
+             poToken = poToken.normalizeAuthValue(),
+             poTokenGvs = poTokenGvs.normalizeAuthValue(),
+             poTokenPlayer = poTokenPlayer.normalizeAuthValue(),
+@@ -102,6 +108,17 @@ data class PlaybackAuthState(
+     }
+ }
+ 
++/**
++ * Headers that pick the acting channel. Without them YouTube falls back to the login's primary
++ * channel. Empty when neither value is known, so logins saved by older versions are unaffected.
++ */
++fun accountHeaders(pageId: String?, authUser: String?): Map<String, String> = buildMap {
++    if (!pageId.isNullOrBlank()) put("X-Goog-PageId", pageId)
++    if (!pageId.isNullOrBlank() || !authUser.isNullOrBlank()) {
++        put("X-Goog-AuthUser", authUser?.takeIf { it.isNotBlank() } ?: "0")
++    }
++}
++
+ private fun String?.normalizeAuthValue(): String? {
+     val trimmed = this?.trim()
+     return trimmed?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+diff --git a/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/YouTube.kt b/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/YouTube.kt
+index 6ed5296..c5d010c 100644
+--- a/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/YouTube.kt
++++ b/app/src/main/java/unshoo/ianshulyadav/pixelmusic/innertube/YouTube.kt
+@@ -126,6 +126,17 @@ object YouTube {
+         set(value) {
+             authState = authState.copy(dataSyncId = value)
+         }
++
++    /** Sets login and channel together so no request can mix one account's cookie with another's id. */
++    fun applySession(cookie: String?, dataSyncId: String?, pageId: String?, authUser: String?) {
++        authState = authState.copy(
++            cookie = cookie,
++            dataSyncId = dataSyncId,
++            pageId = pageId,
++            authUser = authUser,
++        )
++    }
++
+     var cookie: String?
+         get() = authState.cookie
+         set(value) {
+@@ -1547,6 +1558,8 @@ object YouTube {
+                     "$currentTime $sapisid $origin"
+                 )
+                 builder.header("Authorization", "SAPISIDHASH ${currentTime}_$sapisidHash")
++                accountHeaders(auth.pageId, auth.authUser)
++                    .forEach { (name, value) -> builder.header(name, value) }
+             }
+ 
+             val client = okhttp3.OkHttpClient.Builder()
+diff --git a/app/src/main/res/values-es/strings_screens.xml b/app/src/main/res/values-es/strings_screens.xml
+index 1ddeadf..0e0dbee 100644
+--- a/app/src/main/res/values-es/strings_screens.xml
++++ b/app/src/main/res/values-es/strings_screens.xml
+@@ -308,6 +308,10 @@
+     <string name="accounts_sync_library_now">Sincronizar biblioteca ahora</string>
+     <string name="accounts_syncing_library">Sincronizando biblioteca...</string>
+     <string name="accounts_sign_in_youtube">Iniciar sesión en YouTube Music</string>
++    <string name="youtube_auth_switch_account">Cambiar de cuenta</string>
++    <string name="youtube_auth_switch_hint">Para usar otro canal, toca tu foto de perfil en esta página y luego Cambiar de cuenta.</string>
++    <string name="youtube_auth_use_account">Usar esta cuenta</string>
++    <string name="youtube_auth_not_ready">La cuenta aún se está cargando. Inténtalo de nuevo en un momento.</string>
+     <string name="accounts_available_services">Servicios disponibles</string>
+     <string name="player_play_next">Reproducir siguiente</string>
+     <string name="player_save_to_playlist">Guardar en lista</string>
+diff --git a/app/src/main/res/values/strings_screens.xml b/app/src/main/res/values/strings_screens.xml
+index 18c547b..4e48cc3 100644
+--- a/app/src/main/res/values/strings_screens.xml
++++ b/app/src/main/res/values/strings_screens.xml
+@@ -308,6 +308,10 @@
+     <string name="accounts_sync_library_now">Sync Library Now</string>
+     <string name="accounts_syncing_library">Syncing Library...</string>
+     <string name="accounts_sign_in_youtube">Sign in to YouTube Music</string>
++    <string name="youtube_auth_switch_account">Switch account</string>
++    <string name="youtube_auth_switch_hint">To use another channel, tap your profile picture on this page, then Switch account.</string>
++    <string name="youtube_auth_use_account">Use this account</string>
++    <string name="youtube_auth_not_ready">Account is still loading. Try again in a moment.</string>
+     <string name="accounts_available_services">Available Services</string>
+     <string name="player_play_next">Play next</string>
+     <string name="player_save_to_playlist">Save to playlist</string>
+diff --git a/app/src/test/java/com/unshoo/pixelmusic/data/model/youtube/YoutubeSessionTest.kt b/app/src/test/java/com/unshoo/pixelmusic/data/model/youtube/YoutubeSessionTest.kt
+new file mode 100644
+index 0000000..1c0fb7f
+--- /dev/null
++++ b/app/src/test/java/com/unshoo/pixelmusic/data/model/youtube/YoutubeSessionTest.kt
+@@ -0,0 +1,50 @@
++package com.unshoo.pixelmusic.data.model.youtube
++
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertNull
++import org.junit.jupiter.api.Test
++import unshoo.ianshulyadav.pixelmusic.innertube.accountHeaders
++
++class YoutubeSessionTest {
++
++    @Test
++    fun `primary channel has no page id`() {
++        assertEquals(
++            YoutubeSession(dataSyncId = "user", pageId = "", authUser = "0"),
++            YoutubeSession.fromPageConfig("user||", "", "0")
++        )
++    }
++
++    @Test
++    fun `secondary channel acts as the selected channel`() {
++        assertEquals(
++            YoutubeSession(dataSyncId = "channel", pageId = "channel", authUser = "1"),
++            YoutubeSession.fromPageConfig("channel||user", "", "1")
++        )
++    }
++
++    @Test
++    fun `delegated session id is used when data sync id only names the user`() {
++        assertEquals(
++            YoutubeSession(dataSyncId = "channel", pageId = "channel", authUser = "0"),
++            YoutubeSession.fromPageConfig("user||", "channel", "0")
++        )
++    }
++
++    @Test
++    fun `signed out page gives no session`() {
++        listOf(null, "", "||", "null", "undefined").forEach {
++            assertNull(YoutubeSession.fromPageConfig(it, null, null))
++        }
++    }
++
++    @Test
++    fun `headers name the selected channel and login`() {
++        assertEquals(emptyMap<String, String>(), accountHeaders("", ""))
++        assertEquals(mapOf("X-Goog-AuthUser" to "1"), accountHeaders(null, "1"))
++        assertEquals(
++            mapOf("X-Goog-PageId" to "channel", "X-Goog-AuthUser" to "0"),
++            accountHeaders("channel", null)
++        )
++    }
++}
