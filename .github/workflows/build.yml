@@ -1,0 +1,32 @@
+name: Build APK
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: fix
+      - uses: actions/checkout@v7
+        with:
+          repository: ianshulyadav/PixelMusic
+          ref: 6ac57d7f4972d05aa31d2b7b0010aeda0fbd0ccc
+          path: app-source
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Apply the fix
+        working-directory: app-source
+        run: git apply -v ../fix/*.patch*
+      - name: Build
+        working-directory: app-source
+        run: ./gradlew :app:assembleDebug -Ppixelmusic.onlyArm64=true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PixelMusic-fixed
+          path: app-source/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
